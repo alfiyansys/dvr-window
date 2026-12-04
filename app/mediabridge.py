@@ -254,8 +254,16 @@ class MediaBridge:
         )
         resp.raise_for_status()
 
-    def add_playback_path(self, name: str, source_url: str) -> None:
-        self._add_path(name, {"source": source_url, "sourceOnDemand": True})
+    def add_playback_path(self, name: str, source_url: str, transcode: bool = False) -> None:
+        # transcode=True is for H.265 recordings: Chrome has no HEVC-via-MSE
+        # support, so the same runOnDemand ffmpeg re-encode live view uses
+        # (_transcode_path) is applied to the playback path too, otherwise
+        # hls.js hits a fatal error on the HEVC stream.
+        if transcode:
+            path_config = _transcode_path(source_url, name)
+        else:
+            path_config = {"source": source_url, "sourceOnDemand": True}
+        self._add_path(name, path_config)
         self._playback_paths[name] = time.monotonic()
 
     def remove_playback_path(self, name: str) -> None:
