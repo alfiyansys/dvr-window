@@ -220,6 +220,18 @@ machine (`veryfast` libx264 preset) — keeps up, but with little CPU
 headroom; revisit the preset/resolution if this box is resource
 constrained or multiple viewers watch channel 10 concurrently.
 
+**Playback too, not just live view.** `/api/playback/start` applies the
+same transcode (`add_playback_path(..., transcode=True)`, via
+`_main_stream_is_h265` in `app/main.py`) when the channel's main stream
+reports H.265. Before this, a playback path was a plain `source` pointing
+at the DVR's RTSP, so channel 10's "Jump to time"/segment clicks reached
+the browser as HEVC and hls.js failed with a fatal error ("Playback error
+— click a segment to try again") even though the DVR's own web page
+(which has its own HEVC decoder) played the same recording fine. Playback
+transcode is on-demand like live view (only while a client reads the
+path) and costs the same CPU. `/api/download` still uses the plain
+(non-transcoded) path — clips stay in the DVR's original codec.
+
 ### mediamtx as a separate Swarm service
 
 Production (Swarm) runs mediamtx as its own service, not a
