@@ -246,6 +246,20 @@ def _main_track_id(channel_id: int) -> int:
     return channel_id * 100 + 1
 
 
+def _main_stream_is_h265(channel_id: int) -> bool:
+    """Whether this channel's main stream reports H.265, from the DVR's own
+    discovered stream list (same detection _build_paths uses for live view),
+    not a hardcoded channel."""
+    track_id = str(_main_track_id(channel_id))
+    for channel in app.state.channels:
+        if channel["id"] == channel_id:
+            return any(
+                stream["streamId"] == track_id and stream["codec"] == "H.265"
+                for stream in channel["streams"]
+            )
+    return False
+
+
 class PTZMoveRequest(BaseModel):
     pan: int = Field(0, ge=-100, le=100)
     tilt: int = Field(0, ge=-100, le=100)
@@ -358,7 +372,9 @@ def start_playback(req: PlaybackStartRequest):
     )
 
     name = f"pb_ch{req.channelId}_{uuid.uuid4().hex[:8]}"
-    bridge.add_playback_path(name, source_url)
+    # Chrome can't decode HEVC, so H.265 channels (e.g. IP camera 10 on
+    # this DVR) get the same server-side H.264 transcode live view uses.
+    bridge.add_playback_path(name, source_url, transcode=_main_stream_is_h265(req.channelId))
 
     return {
         "name": name,
