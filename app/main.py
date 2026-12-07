@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -13,14 +16,23 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from app.config import load_settings
+from app.downloads import DOWNLOAD_MAX_SECONDS, DownloadManager, Job, ManagerError
 from app.isapi import ISAPIClient
-from app.mediabridge import HLS_PORT, WEBRTC_PORT, MediaBridge, stream_path_name
+from app.mediabridge import HLS_PORT, WEBRTC_PORT, CaptureCancelled, MediaBridge, stream_path_name
 
 settings = load_settings()
+log = logging.getLogger(__name__)
 
 DOWNLOAD_DIR = Path(__file__).resolve().parent.parent / "tmp" / "downloads"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-MAX_DOWNLOAD_SECONDS = 300
+# Download jobs search the DVR fresh at job start: up to 5 pages of 40 segments
+# covers far more than a 30-minute range ever needs (segments are 27-90 min).
+DOWNLOAD_SEARCH_PAGES = 5
+DOWNLOAD_SEARCH_PAGE_SIZE = 40
+# Pieces shorter than this are dropped; a gap longer than this between two
+# pieces is logged (the final clip simply lacks that time).
+CLIP_MIN_PIECE_SECONDS = 1.0
+CLIP_MAX_GAP_SECONDS = 2.0
 
 SNAPSHOT_DIR = Path(__file__).resolve().parent.parent / "tmp" / "snapshots"
 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -48,12 +60,18 @@ async def lifespan(app: FastAPI):
     bridge.start(settings.device, channels)
     app.state.bridge = bridge
 
+    downloads = DownloadManager(DOWNLOAD_DIR, run_job)
+    downloads.start()
+    app.state.downloads = downloads
+
     gc_task = asyncio.create_task(_reconcile_paths_loop(bridge))
 
     try:
         yield
     finally:
         gc_task.cancel()
+        # Before bridge.stop(): cancelling a running job stops its ffmpeg via the bridge.
+        downloads.shutdown()
         bridge.stop()
         isapi.close()
 
@@ -71,9 +89,20 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 # endpoints. This only covers the FastAPI side — the live video itself
 # flows DVR -> mediamtx -> browser directly (never through here), so
 # mediamtx has its own matching auth, see app/mediabridge.py.
+#
+# One narrow exception: GET /api/download/<job>/file is reached by a plain
+# <a href> (no header), so it is authenticated by its own single-use token
+# in the handler instead. The pattern is anchored and exact (32 hex job id,
+# GET only), so nothing else is exempt and a token in the query string
+# cannot open any other route.
+_DOWNLOAD_FILE_PATH_RE = re.compile(r"^/api/download/[0-9a-f]{32}/file$")
+
+
 @app.middleware("http")
 async def require_api_key(request: Request, call_next):
     if request.url.path.startswith("/api/"):
+        if request.method == "GET" and _DOWNLOAD_FILE_PATH_RE.match(request.url.path):
+            return await call_next(request)
         if request.headers.get("X-Auth-Key") != settings.auth_key:
             return JSONResponse(status_code=401, content={"detail": "Invalid or missing X-Auth-Key"})
     return await call_next(request)
@@ -420,12 +449,27 @@ def get_snapshot(channelId: int | None = None, name: str | None = None):
     return Response(content=jpeg, media_type="image/jpeg")
 
 
-# Pieces shorter than this are dropped; a gap longer than this between two
-# pieces is logged (the final clip simply lacks that time).
-CLIP_MIN_PIECE_SECONDS = 1.0
+class DownloadRequest(BaseModel):
+    channelId: int
+    startTime: str
+    endTime: str
 
-CLIP_MAX_GAP_SECONDS = 2.0
 
+def _parse_iso(value: str, field: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.rstrip("Z"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{field} is not a valid timestamp")
+
+
+def _client_id(request: Request) -> str:
+    """Owner key for download jobs: a hash of the caller's auth key, so the raw
+    key is never stored. The middleware already rejected missing/wrong keys on
+    every route that calls this, so "anon" only appears if that ever changes."""
+    key = request.headers.get("X-Auth-Key")
+    if not key:
+        return "anon"
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
 def _plan_clip_pieces(
@@ -467,53 +511,176 @@ def _plan_clip_pieces(
     return pieces, gaps
 
 
-class DownloadRequest(BaseModel):
-    channelId: int
-    startTime: str
-    endTime: str
-
-
-@app.post("/api/download")
-def download_clip(req: DownloadRequest):
-    isapi: ISAPIClient = app.state.isapi
-    bridge: MediaBridge = app.state.bridge
-
-    start = datetime.fromisoformat(req.startTime.rstrip("Z"))
-    end = datetime.fromisoformat(req.endTime.rstrip("Z"))
-    duration = (end - start).total_seconds()
-    if duration <= 0:
-        raise HTTPException(status_code=400, detail="endTime must be after startTime")
-    if duration > MAX_DOWNLOAD_SECONDS:
-        raise HTTPException(status_code=400, detail=f"Range too long — max {MAX_DOWNLOAD_SECONDS}s per download")
-
-    # Same staleness/boundary caveats as playback (see start_playback) — a
-    # fresh, nudged-forward search keeps the name/size token valid.
-    track_id = _main_track_id(req.channelId)
-    search_start = _nudge_time(req.startTime, seconds=2)
-    matches = isapi.search_recordings(track_id, search_start, req.endTime, max_pages=1, page_size=1)
+def _fresh_piece_source(isapi: ISAPIClient, track_id: int, lo: datetime, hi: datetime) -> tuple[str, float]:
+    """Re-search one piece right before capturing it (playback URIs go stale, and
+    idle playback paths are garbage-collected). Returns the rtsp URL with device
+    credentials embedded, plus the seconds that URL will actually deliver."""
+    piece_start = lo.strftime("%Y-%m-%dT%H:%M:%SZ")
+    piece_end = hi.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Same CMSearch boundary nudge as start_playback (see the note there).
+    search_start = _nudge_time(piece_start, seconds=2)
+    search_end = max(piece_end, search_start)
+    matches = isapi.search_recordings(track_id, search_start, search_end, max_pages=1, page_size=1)
     if not matches:
-        raise HTTPException(status_code=404, detail="No recording found for that time range")
+        raise RuntimeError("Recording for part of the range is no longer available")
 
-    precise_uri = _rewrite_playback_window(matches[0]["playbackURI"], req.startTime, req.endTime)
+    match = matches[0]
+    match_start = datetime.fromisoformat(match["startTime"].rstrip("Z"))
+    match_end = datetime.fromisoformat(match["endTime"].rstrip("Z"))
+    eff_start = max(lo, match_start)
+    eff_end = min(hi, match_end)
+    seconds = (eff_end - eff_start).total_seconds()
+    if seconds < CLIP_MIN_PIECE_SECONDS:
+        raise RuntimeError("Recording for part of the range is no longer available")
+
+    precise_uri = _rewrite_playback_window(
+        match["playbackURI"],
+        eff_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        eff_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
     device = settings.device
     source_url = precise_uri.replace(
         "rtsp://", f"rtsp://{device.username}:{device.password}@", 1
     )
+    return source_url, seconds
 
-    name = f"dl_ch{req.channelId}_{uuid.uuid4().hex[:8]}"
-    bridge.add_playback_path(name, source_url)
+
+def _drop_playback_path(bridge: MediaBridge, name: str) -> None:
     try:
-        output_path = DOWNLOAD_DIR / f"{name}.mp4"
-        bridge.capture_clip(name, duration_seconds=duration, output_path=output_path)
-    finally:
         bridge.remove_playback_path(name)
+    except Exception:
+        # Never let cleanup mask the real error; the idle GC sweep catches leftovers.
+        log.warning("could not remove download playback path %s", name)
+
+
+def run_job(job: Job, on_progress) -> Path:
+    """Capture one download job. Runs on the download worker thread (app/downloads.py).
+
+    Searches the DVR fresh, captures each recording piece through its own
+    playback path, then stream-copies the pieces into one mp4. Pieces are
+    removed on every exit path; the manager removes the final file on failure."""
+    isapi: ISAPIClient = app.state.isapi
+    bridge: MediaBridge = app.state.bridge
+    manager: DownloadManager = app.state.downloads
+    work_path = manager.work_path(job)
+
+    start = datetime.fromisoformat(job.start.rstrip("Z"))
+    end = datetime.fromisoformat(job.end.rstrip("Z"))
+    track_id = _main_track_id(job.channel_id)
+
+    segments = isapi.search_recordings(
+        track_id, _nudge_time(job.start, seconds=2), job.end,
+        max_pages=DOWNLOAD_SEARCH_PAGES, page_size=DOWNLOAD_SEARCH_PAGE_SIZE,
+    )
+    pieces, gaps = _plan_clip_pieces(segments, start, end)
+    for gap in gaps:
+        log.warning("download %s: %.0f s without recording inside the range; the clip skips it", job.id, gap)
+    if not pieces:
+        raise RuntimeError("No recording found for that time range")
+
+    total = sum((hi - lo).total_seconds() for lo, hi in pieces)
+    done = 0.0
+    piece_paths: list[Path] = []
+    try:
+        for n, (lo, hi) in enumerate(pieces):
+            if job.cancel_event.is_set():
+                raise CaptureCancelled()
+            piece_seconds = (hi - lo).total_seconds()
+            piece_path = work_path.parent / f"{work_path.stem}.piece{n}.mp4"
+            piece_paths.append(piece_path)
+            name = f"dl_{job.id}_{n}"
+            base = done
+
+            def piece_progress(fraction: float, base: float = base, piece_seconds: float = piece_seconds) -> None:
+                on_progress((base + fraction * piece_seconds) / total)
+
+            source_url, window_seconds = _fresh_piece_source(isapi, track_id, lo, hi)
+            try:
+                bridge.add_playback_path(name, source_url)
+                bridge.capture_clip_job(
+                    name, window_seconds, piece_path,
+                    on_progress=piece_progress, cancel_event=job.cancel_event,
+                )
+            finally:
+                _drop_playback_path(bridge, name)
+            done += piece_seconds
+
+        if job.cancel_event.is_set():
+            raise CaptureCancelled()
+        bridge.concat_clips(piece_paths, work_path)
+        return work_path
+    finally:
+        for piece_path in piece_paths:
+            piece_path.unlink(missing_ok=True)
+
+
+@app.post("/api/download", status_code=202)
+def create_download(req: DownloadRequest, request: Request):
+    downloads: DownloadManager = app.state.downloads
+
+    start = _parse_iso(req.startTime, "startTime")
+    end = _parse_iso(req.endTime, "endTime")
+    duration = (end - start).total_seconds()
+    if duration <= 0:
+        raise HTTPException(status_code=400, detail="endTime must be after startTime")
+    if start.date() != end.date():
+        raise HTTPException(status_code=400, detail="range must not cross midnight")
 
     filename = f"ch{req.channelId}_{start.strftime('%Y%m%d_%H%M%S')}.mp4"
+    try:
+        job = downloads.submit(
+            _client_id(request), req.channelId, req.startTime, req.endTime, duration, filename,
+        )
+    except ManagerError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    status = downloads.status_dict(job)
+    return {"jobId": job.id, "status": status["status"], "estimateSeconds": status["estimateSeconds"]}
+
+
+@app.get("/api/download/{job_id}")
+def get_download(job_id: str, request: Request):
+    downloads: DownloadManager = app.state.downloads
+    job = downloads.get_for(job_id, _client_id(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Download not found")
+    return downloads.status_dict(job)
+
+
+@app.delete("/api/download/{job_id}")
+def cancel_download(job_id: str, request: Request):
+    downloads: DownloadManager = app.state.downloads
+    client = _client_id(request)
+    if downloads.get_for(job_id, client) is None:
+        raise HTTPException(status_code=404, detail="Download not found")
+    downloads.cancel(job_id, client)
+    return {"ok": True}
+
+
+@app.post("/api/download/{job_id}/token")
+def issue_download_token(job_id: str, request: Request):
+    downloads: DownloadManager = app.state.downloads
+    try:
+        token = downloads.issue_token(job_id, _client_id(request))
+    except ManagerError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return {"url": f"/api/download/{job_id}/file?token={token}"}
+
+
+@app.get("/api/download/{job_id}/file")
+def get_download_file(job_id: str, token: str = ""):
+    # Authenticated only by the single-use token (see the middleware exemption).
+    # Every failure gives the same answer, so a probe learns nothing.
+    downloads: DownloadManager = app.state.downloads
+    job = downloads.consume_token(job_id, token)
+    if job is None or job.path is None or not job.path.is_file():
+        raise HTTPException(status_code=404, detail="Download not found or link expired")
+    # Streamed from disk by FileResponse; mark_served runs only after the body is sent.
     return FileResponse(
-        output_path,
+        job.path,
         media_type="video/mp4",
-        filename=filename,
-        background=BackgroundTask(output_path.unlink),
+        filename=job.filename,
+        headers={"Cache-Control": "no-store"},
+        background=BackgroundTask(downloads.mark_served, job_id),
     )
 
 
