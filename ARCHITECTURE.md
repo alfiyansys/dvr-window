@@ -433,6 +433,12 @@ directly instead of through a rendered page.)
 
 ## Clip download design
 
+> **Superseded flow.** `/api/download` is now a background job API, see
+> "Clip download as background jobs" at the end of this section. The
+> capture mechanics below (steps 1-3 and the dead ends) still apply, but
+> now per recording-segment piece rather than once per request, and the
+> request no longer returns the file directly.
+
 `/api/download` doesn't use `ContentMgmt/download` (see ISAPI
 reference above — it ignores the requested time range) or the DVR's
 playback RTSP `endtime` (found unreliable, see below). Instead:
@@ -473,6 +479,46 @@ Two dead ends hit along the way, kept here so they aren't retried:
   streaming for 39+ seconds until the client's own timeout killed it.
   The real cutoff is enforced by ffmpeg's `-t`, not by trusting the
   DVR/mediamtx to stop on their own.
+
+### Clip download as background jobs
+
+The synchronous version held one HTTP request open for the whole clip
+(the DVR plays back in real time) and was capped at 300 s. Clips are now
+jobs (`app/downloads.py`, wired in `app/main.py`):
+
+- `POST /api/download` validates and queues, returns `202 {jobId}`. The
+  cap is `DOWNLOAD_MAX_SECONDS` (env, default 1800, ceiling 3600);
+  ranges across midnight are rejected; a disk-space pre-check returns
+  507. One worker, FIFO queue of at most 3, one active job per client
+  (client = sha256 of the auth key, so with one shared key this means
+  one download at a time), otherwise 429.
+- `GET /api/download/{id}` reports status/progress/queue position;
+  `DELETE` cancels (ffmpeg gets `q`, then terminate, then kill).
+- The file is fetched with `POST .../token` (normal auth) then
+  `GET .../file?token=`: a single-use, 120 s token, streamed by
+  `FileResponse` through a plain `<a href>`, so a multi-GB clip never
+  becomes a browser blob. That `GET` is the only `/api` route exempt
+  from the `X-Auth-Key` middleware (exact anchored pattern, GET only).
+- **Clips cross recording segments.** The DVR ends the RTSP session at
+  the end of a segment (see "Continuous playback across recording
+  segments"), and segments are ~27-90 min, so `run_job` searches every
+  segment in the range inside the worker (a fresh search per piece, as
+  playback URIs go stale and the playback-path GC drops paths with no
+  reader after ~60 s), captures each piece with
+  `MediaBridge.capture_clip_job` (Popen, progress from
+  `-progress pipe:1`, RTSP socket timeout, duration+60 s watchdog,
+  fragmented MP4 so a cut-short file still plays) and joins them with
+  `MediaBridge.concat_clips` (ffmpeg concat demuxer, stream copy).
+  `_plan_clip_pieces` is the pure clamp/gap logic. Gaps over 2 s are
+  logged and the clip simply lacks that time. Verified on the real DVR:
+  a 60 s clip across a segment boundary came out as one 60 s file with
+  continuous overlay timestamps.
+- Jobs, the worker and the active ffmpeg live in process memory, so the
+  app **must run a single uvicorn worker** (comment in the Dockerfile);
+  a redeploy drops running jobs and the UI reports "download lost".
+  Files live in `tmp/downloads`, wiped at startup and swept by TTL
+  (30 min after done, 10 min after served).
+- H.265 channels are still stream-copied (HEVC mp4), no transcode.
 
 ## Snapshot design
 
