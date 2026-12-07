@@ -2,6 +2,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -109,6 +110,9 @@ class MediaBridge:
         self._live_paths: dict[str, dict] = {}
         # name -> monotonic last-active timestamp, for reconcile_paths.
         self._playback_paths: dict[str, float] = {}
+        # Guards _playback_paths: written by the job worker thread (add/remove)
+        # and the GC sweep (reconcile_paths). Never held across mediamtx API calls.
+        self._playback_lock = threading.Lock()
 
     def start(self, device: DeviceConfig, channels: list[dict]) -> None:
         paths = _build_paths(device, channels)
@@ -264,7 +268,8 @@ class MediaBridge:
         else:
             path_config = {"source": source_url, "sourceOnDemand": True}
         self._add_path(name, path_config)
-        self._playback_paths[name] = time.monotonic()
+        with self._playback_lock:
+            self._playback_paths[name] = time.monotonic()
 
     def remove_playback_path(self, name: str) -> None:
         httpx.delete(
@@ -272,7 +277,8 @@ class MediaBridge:
             auth=(MEDIAMTX_BACKEND_USER, AUTH_KEY),
             timeout=5.0,
         )
-        self._playback_paths.pop(name, None)
+        with self._playback_lock:
+            self._playback_paths.pop(name, None)
 
     def reconcile_paths(self, idle_ttl: float = 60.0) -> tuple[list[str], list[str]]:
         """Called every 30s from the background sweep in app/main.py — does
@@ -309,7 +315,13 @@ class MediaBridge:
 
         Returns (live_paths_recovered, playback_paths_removed).
         """
-        if MEDIAMTX_SELF_MANAGED and not self._playback_paths:
+        # Snapshot BEFORE the list call: a path added concurrently by the job
+        # worker is then either absent from this snapshot, or was created before
+        # the GET and so shows up in `items`. Taking it after the GET would let a
+        # brand-new path look "gone" and lose its bookkeeping.
+        with self._playback_lock:
+            playback_snapshot = list(self._playback_paths.items())
+        if MEDIAMTX_SELF_MANAGED and not playback_snapshot:
             return [], []
         try:
             resp = httpx.get(
@@ -331,15 +343,17 @@ class MediaBridge:
 
         now = time.monotonic()
         removed = []
-        for name, last_active in list(self._playback_paths.items()):
+        for name, last_active in playback_snapshot:
             item = items.get(name)
             if item is None:
                 # Already gone some other way (e.g. explicit stop raced this
                 # sweep) — drop the bookkeeping, nothing to delete.
-                self._playback_paths.pop(name, None)
+                with self._playback_lock:
+                    self._playback_paths.pop(name, None)
                 continue
             if item.get("readers"):
-                self._playback_paths[name] = now
+                with self._playback_lock:
+                    self._playback_paths[name] = now
                 continue
             if now - last_active >= idle_ttl:
                 self.remove_playback_path(name)
