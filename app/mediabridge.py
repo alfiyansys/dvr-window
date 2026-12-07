@@ -603,6 +603,38 @@ class MediaBridge:
         if progress["seconds"] is not None:
             return progress["seconds"]
         return float(duration_seconds)
+
+    def concat_clips(self, piece_paths: list[Path], output_path: Path) -> None:
+        """Join already-captured mp4 pieces into output_path with stream copy."""
+        if not piece_paths:
+            raise ValueError("concat_clips needs at least one piece")
+        if len(piece_paths) == 1:
+            os.replace(piece_paths[0], output_path)
+            return
+
+        fd, list_name = tempfile.mkstemp(prefix=".concat-", suffix=".txt", dir=output_path.parent)
+        list_path = Path(list_name)
+        try:
+            with os.fdopen(fd, "w") as f:
+                for piece in piece_paths:
+                    # concat demuxer quoting: wrap in single quotes, and write
+                    # each embedded ' as '\'' .
+                    escaped = str(Path(piece).resolve()).replace("'", "'\\''")
+                    f.write(f"file '{escaped}'\n")
+            try:
+                result = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "warning", "-f", "concat", "-safe", "0",
+                     "-i", str(list_path), "-c", "copy", "-movflags", "+faststart",
+                     str(output_path)],
+                    timeout=300, capture_output=True,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("ffmpeg concat timed out") from exc
+            if result.returncode != 0:
+                raise RuntimeError(f"ffmpeg concat failed: {result.stderr.decode(errors='replace')}")
+        finally:
+            list_path.unlink(missing_ok=True)
+
     def capture_frame(self, name: str, output_path: Path) -> None:
         """Grab one real frame from a live path via the RTSP re-serve, for
         `/api/snapshot`.
