@@ -38,5 +38,9 @@ EXPOSE 8896
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://127.0.0.1:8896/healthz || exit 1
 
+# Keep a single worker (uvicorn's default; do not add --workers): the download
+# job registry (app/downloads.py) and the active capture ffmpeg
+# (app/mediabridge.py) live in this process's memory, so a second worker
+# would not see each other's jobs.
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8896"]
