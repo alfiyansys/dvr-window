@@ -420,6 +420,53 @@ def get_snapshot(channelId: int | None = None, name: str | None = None):
     return Response(content=jpeg, media_type="image/jpeg")
 
 
+# Pieces shorter than this are dropped; a gap longer than this between two
+# pieces is logged (the final clip simply lacks that time).
+CLIP_MIN_PIECE_SECONDS = 1.0
+
+CLIP_MAX_GAP_SECONDS = 2.0
+
+
+
+def _plan_clip_pieces(
+    segments: list[dict], start: datetime, end: datetime,
+) -> tuple[list[tuple[datetime, datetime]], list[float]]:
+    """Pure part of run_job: turn DVR segment matches into the pieces to capture.
+
+    `segments` are search_recordings() dicts ({"startTime", "endTime", ...}, DVR
+    wall-clock strings). Each segment is clamped to [start, end]; segments
+    entirely outside the range and pieces shorter than CLIP_MIN_PIECE_SECONDS
+    are dropped. Overlap between neighbouring segments is trimmed so no footage
+    appears twice. Returns (pieces in time order, gap lengths in seconds for
+    every gap longer than CLIP_MAX_GAP_SECONDS between consecutive pieces)."""
+    windows = []
+    for seg in segments:
+        seg_start = datetime.fromisoformat(seg["startTime"].rstrip("Z"))
+        seg_end = datetime.fromisoformat(seg["endTime"].rstrip("Z"))
+        lo = max(seg_start, start)
+        hi = min(seg_end, end)
+        if (hi - lo).total_seconds() < CLIP_MIN_PIECE_SECONDS:
+            continue
+        windows.append((lo, hi))
+    windows.sort()
+
+    pieces: list[tuple[datetime, datetime]] = []
+    gaps: list[float] = []
+    for lo, hi in windows:
+        if pieces:
+            prev_hi = pieces[-1][1]
+            if lo < prev_hi:
+                lo = prev_hi  # overlapping segments: keep the earlier footage only
+            else:
+                gap = (lo - prev_hi).total_seconds()
+                if gap > CLIP_MAX_GAP_SECONDS:
+                    gaps.append(gap)
+        if (hi - lo).total_seconds() < CLIP_MIN_PIECE_SECONDS:
+            continue
+        pieces.append((lo, hi))
+    return pieces, gaps
+
+
 class DownloadRequest(BaseModel):
     channelId: int
     startTime: str
