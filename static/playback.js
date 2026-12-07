@@ -11,11 +11,11 @@ let continuousTimer = null;
 // The day currently shown by search() — drives the timeline scrubber below.
 let loadedSegments = [];
 let loadedDate = null;
-// Background download job (app/downloads.py). The job id is also kept in
-// sessionStorage so a reload resumes watching it. `downloadPoll` is the one
-// active poll loop; starting or cancelling a job stops the old one first, so
-// two loops can never run at once.
-const DOWNLOAD_JOB_KEY = 'dvr.downloadJob';
+// Background download job (app/downloads.py). The button shows the job started
+// from this page; the Downloads panel (refreshDownloads, below) lists all of the
+// user's jobs from the server, which is the source of truth after a reload.
+// `downloadPoll` is the one active poll loop; starting or cancelling a job stops
+// the old one first, so two loops can never run at once.
 const DOWNLOAD_POLL_MS = 2000;
 const DOWNLOAD_MAX_FAILURES = 5;
 const DOWNLOAD_FOOTNOTE = 'Saved as stream copy (H.265 channels stay H.265)';
@@ -380,9 +380,8 @@ async function downloadClip() {
     return;
   }
   const job = await res.json();
-  const channelId = Number(currentChannelId);
-  sessionStorage.setItem(DOWNLOAD_JOB_KEY, JSON.stringify({ jobId: job.jobId, channelId }));
-  startDownloadPoll(job.jobId, channelId, job.estimateSeconds);
+  startDownloadPoll(job.jobId, Number(currentChannelId), job.estimateSeconds);
+  refreshDownloads(); // the panel shows the new job too, and its loop starts if needed
 }
 
 // Restores the download button and hides Cancel.
@@ -440,8 +439,8 @@ function stopDownloadPoll() {
 function endDownload(poll) {
   if (poll !== downloadPoll) return;
   stopDownloadPoll();
-  sessionStorage.removeItem(DOWNLOAD_JOB_KEY);
   idleDownloadUi();
+  refreshDownloads();
 }
 
 // Schedules the next poll only after this one finished, so polls never overlap.
@@ -514,14 +513,21 @@ async function saveDownload(poll, job) {
     alert('Download failed: could not get the file link — please try again');
     return;
   }
+  savedInThisPage.add(poll.jobId);
+  clickDownloadLink(url, job.filename);
+  endDownload(poll);
+}
+
+// Triggers the browser's own download of a single-use link (see the note in
+// saveDownload). The anchor is attached only for the click, then removed.
+function clickDownloadLink(url, filename) {
   const a = document.createElement('a');
   a.href = url;
-  a.download = job.filename;
+  a.download = filename;
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  endDownload(poll);
 }
 
 // Cancel: stop watching and restore the UI at once, then tell the server.
@@ -535,18 +541,160 @@ async function cancelDownload() {
   } catch (e) {
     alert('Could not cancel on the server — the download may still finish');
   }
+  refreshDownloads();
 }
 
-// On page load: resume watching a job started before a reload, if remembered.
-function resumeDownload() {
-  let saved = null;
-  try { saved = JSON.parse(sessionStorage.getItem(DOWNLOAD_JOB_KEY)); } catch (e) { saved = null; }
-  if (!saved || !saved.jobId) {
-    sessionStorage.removeItem(DOWNLOAD_JOB_KEY);
+// ---------------------------------------------------------------------------
+// Downloads panel: every job the caller has on the server (GET /api/download),
+// newest first. It is the source of truth, so a reload or a second tab shows
+// running, finished and failed jobs. It never downloads by itself: a finished
+// job gets only the manual Download button. Only queued/running jobs keep the
+// list polling (every DOWNLOADS_POLL_MS); otherwise it stops until the next
+// refresh (page load, submit, cancel, dismiss, or a job ending on this page).
+// ---------------------------------------------------------------------------
+const DOWNLOADS_POLL_MS = 2000;
+const DOWNLOADS_RETRY_MS = 10000;
+let downloadsTimer = null;
+let downloadsRefreshing = null;   // in-flight refresh: refreshes never overlap
+let downloadsRerun = false;       // a refresh was requested while one was in flight
+let downloadsWereActive = false;  // last good list had a queued/running job
+const savedInThisPage = new Set(); // job ids this page already saved (auto or manual)
+
+function isActiveJob(job) {
+  return job.status === 'queued' || job.status === 'running';
+}
+
+// Single entry point. Calls made while a refresh is in flight are folded into one
+// re-run after it, so there is never more than one request at a time.
+function refreshDownloads() {
+  if (downloadsRefreshing) { downloadsRerun = true; return downloadsRefreshing; }
+  clearTimeout(downloadsTimer);
+  downloadsTimer = null;
+  downloadsRefreshing = loadDownloads().finally(() => {
+    downloadsRefreshing = null;
+    if (downloadsRerun) { downloadsRerun = false; refreshDownloads(); }
+  });
+  return downloadsRefreshing;
+}
+
+function scheduleDownloadsRefresh(ms) {
+  clearTimeout(downloadsTimer);
+  downloadsTimer = setTimeout(() => { downloadsTimer = null; refreshDownloads(); }, ms);
+}
+
+async function loadDownloads() {
+  let jobs;
+  try {
+    const res = await authFetch('/api/download');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    jobs = (await res.json()).jobs || [];
+  } catch (e) {
+    // Quiet: no alert. Retry later only if a job was still in progress when we last saw the list.
+    if (downloadsWereActive) scheduleDownloadsRefresh(DOWNLOADS_RETRY_MS);
     return;
   }
-  document.getElementById('downloadControls').style.display = 'inline-flex';
-  startDownloadPoll(saved.jobId, saved.channelId, null);
+  renderDownloads(jobs);
+  downloadsWereActive = jobs.some(isActiveJob);
+  if (downloadsWereActive) scheduleDownloadsRefresh(DOWNLOADS_POLL_MS);
+}
+
+function renderDownloads(jobs) {
+  const panel = document.getElementById('downloadsPanel');
+  const list = document.getElementById('downloadsList');
+  list.innerHTML = '';
+  panel.style.display = jobs.length ? 'block' : 'none';
+  for (const job of jobs) list.appendChild(buildDownloadRow(job));
+}
+
+// Every server string goes in through textContent: channel names, the error text.
+function buildDownloadRow(job) {
+  const served = job.served || savedInThisPage.has(job.id);
+  const active = isActiveJob(job);
+
+  const row = document.createElement('div');
+  row.className = 'dl-row';
+
+  const label = document.createElement('div');
+  label.className = 'dl-label';
+  label.textContent = `${downloadChannelName(job.channelId)} · ${hms(job.start)} – ${hms(job.end)}`;
+  row.appendChild(label);
+
+  const status = document.createElement('div');
+  status.className = 'dl-status';
+  status.textContent = downloadStatusText(job, served);
+  row.appendChild(status);
+
+  if (active) {
+    const bar = document.createElement('progress');
+    bar.max = 1;
+    bar.value = job.status === 'running' ? (job.progress || 0) : 0;
+    row.appendChild(bar);
+    row.appendChild(downloadRowButton('Cancel', () => deleteDownloadJob(job.id, 'Could not cancel on the server — the download may still finish')));
+  } else if (job.status === 'done' && !served) {
+    row.appendChild(downloadRowButton('Download ⬇', () => downloadJobFile(job)));
+  }
+  if (!active) {
+    row.appendChild(downloadRowButton('✕', () => deleteDownloadJob(job.id, 'Could not remove the download on the server'), 'Remove from this list'));
+  }
+  return row;
+}
+
+function downloadChannelName(channelId) {
+  const ch = channels.find(c => String(c.id) === String(channelId));
+  return ch ? ch.name : `Ch ${channelId}`;
+}
+
+function downloadStatusText(job, served) {
+  switch (job.status) {
+    case 'queued': return job.position ? `Queued (#${job.position})` : 'Queued';
+    case 'running': return `Preparing ${Math.floor((job.progress || 0) * 100)}%`;
+    case 'done': return served ? 'Downloaded' : 'Ready';
+    case 'error': return `Failed: ${job.error || 'unknown error'}`;
+    case 'cancelled': return 'Cancelled';
+    default: return job.status;
+  }
+}
+
+function downloadRowButton(text, onClick, title) {
+  const btn = document.createElement('button');
+  btn.textContent = text;
+  if (title) btn.title = title;
+  btn.onclick = () => { btn.disabled = true; onClick(); };
+  return btn;
+}
+
+// Cancel (active job) and dismiss (finished job) are the same DELETE. 404 means
+// it is already gone, which is the state we want. Either way the list is refreshed.
+async function deleteDownloadJob(jobId, failMessage) {
+  try {
+    const res = await authFetch(`/api/download/${jobId}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+  } catch (e) {
+    alert(failMessage);
+  }
+  refreshDownloads();
+}
+
+// Manual download from the panel: same single-use link as the button flow.
+async function downloadJobFile(job) {
+  let url;
+  try {
+    const res = await authFetch(`/api/download/${job.id}/token`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      alert(`Download failed: ${err.detail || res.statusText}`);
+      refreshDownloads();
+      return;
+    }
+    url = (await res.json()).url;
+  } catch (e) {
+    alert('Download failed: could not get the file link — please try again');
+    refreshDownloads();
+    return;
+  }
+  savedInThisPage.add(job.id);
+  clickDownloadLink(url, job.filename);
+  refreshDownloads();
 }
 
 async function takeSnapshot() {
@@ -598,5 +746,6 @@ document.getElementById('video').addEventListener('timeupdate', updateMarker);
 // Auto-run a search for today (the date field is already pre-filled by the
 // IIFE above) once channels are loaded, so segments/timeline show up
 // without requiring a manual "Search recordings" click.
-ensureAuthKey().then(loadChannels).then(search);
-resumeDownload();
+// The Downloads panel loads after channels (its rows show channel names).
+// It never downloads by itself; a job still in progress just keeps showing.
+ensureAuthKey().then(loadChannels).then(() => { refreshDownloads(); return search(); });
