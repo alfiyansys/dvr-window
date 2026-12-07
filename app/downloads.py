@@ -118,6 +118,7 @@ class Job:
     token: str | None = None
     token_expires: float | None = None
     served: bool = False
+    created_wall: float = field(default_factory=time.time)   # epoch seconds, for the UI only
 
 
 class DownloadManager:
@@ -298,6 +299,14 @@ class DownloadManager:
                 return None
             return job
 
+    def list_for(self, client: str) -> list[Job]:
+        """Owner-only: this client's jobs still in the registry (finished ones too),
+        newest first. Empty for an unknown client."""
+        with self._lock:
+            mine = [j for j in self._jobs.values() if j.client == client]
+        # Reversed insertion order first, so ties (same clock tick) stay newest-first too.
+        return sorted(reversed(mine), key=lambda j: j.created, reverse=True)
+
     def status_dict(self, job: Job) -> dict:
         with self._lock:
             return {
@@ -309,6 +318,11 @@ class DownloadManager:
                 "size": job.size,
                 "position": self._position(job),
                 "estimateSeconds": self._estimate(job),
+                "channelId": job.channel_id,
+                "start": job.start,
+                "end": job.end,
+                "created": round(job.created_wall, 3),
+                "served": job.served,
             }
 
     def cancel(self, job_id: str, client: str) -> bool:
@@ -334,6 +348,23 @@ class DownloadManager:
                 del self._jobs[job.id]
                 return True
             return False
+
+    def dismiss(self, job_id: str, client: str) -> bool:
+        """Owner-only DELETE semantics. Active jobs (queued/running) are cancelled as in
+        cancel(). Finished jobs (done, error, cancelled) are removed from the registry
+        and their file deleted, so the panel can dismiss rows. Returns False for
+        unknown or foreign jobs (already removed counts as unknown)."""
+        with self._lock:
+            job = self.get_for(job_id, client)
+            if job is None:
+                return False
+            if job.status in ACTIVE_STATUSES:
+                return self.cancel(job_id, client)
+            self._remove_files(job)
+            job.token = None
+            job.token_expires = None
+            del self._jobs[job.id]
+            return True
 
     def issue_token(self, job_id: str, client: str) -> str:
         """Single-use download token, valid TOKEN_TTL seconds. Replaces any previous one."""

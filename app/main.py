@@ -652,6 +652,14 @@ def create_download(req: DownloadRequest, request: Request):
     return {"jobId": job.id, "status": status["status"], "estimateSeconds": status["estimateSeconds"]}
 
 
+@app.get("/api/download")
+def list_downloads(request: Request):
+    # The caller's own jobs, newest first (the Downloads panel's source of truth).
+    downloads: DownloadManager = app.state.downloads
+    jobs = downloads.list_for(_client_id(request))
+    return {"jobs": [downloads.status_dict(job) for job in jobs]}
+
+
 @app.get("/api/download/{job_id}")
 def get_download(job_id: str, request: Request):
     downloads: DownloadManager = app.state.downloads
@@ -663,11 +671,11 @@ def get_download(job_id: str, request: Request):
 
 @app.delete("/api/download/{job_id}")
 def cancel_download(job_id: str, request: Request):
+    # Active job: cancelled. Finished job (done/error/cancelled): removed with its file.
+    # A second DELETE for the same job finds nothing and gets 404, the same end state.
     downloads: DownloadManager = app.state.downloads
-    client = _client_id(request)
-    if downloads.get_for(job_id, client) is None:
+    if not downloads.dismiss(job_id, _client_id(request)):
         raise HTTPException(status_code=404, detail="Download not found")
-    downloads.cancel(job_id, client)
     return {"ok": True}
 
 
