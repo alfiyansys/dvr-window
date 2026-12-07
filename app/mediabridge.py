@@ -1,5 +1,6 @@
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -100,6 +101,112 @@ def _build_paths(device: DeviceConfig, channels: list[dict]) -> dict:
     return paths
 
 
+class CaptureCancelled(Exception):
+    """Raised by MediaBridge.capture_clip_job when its cancel_event is set.
+    The partial output file has already been removed by the time this is raised."""
+
+
+# Extra time past the clip length before capture_clip_job's watchdog kills
+# ffmpeg. Module-level so the test script can shorten it.
+CAPTURE_WATCHDOG_GRACE = 60.0
+
+
+def _capture_cmd(input_url: str, duration_seconds: float, output_path: Path) -> list[str]:
+    """ffmpeg argv for capture_clip_job. The RTSP-only input options are added
+    only for rtsp:// inputs, so the same argv can be run against a local file
+    in tests (ffmpeg rejects -timeout on a non-RTSP input)."""
+    cmd = ["ffmpeg", "-y", "-v", "warning"]
+    if input_url.startswith("rtsp://"):
+        # -timeout is the RTSP socket timeout in microseconds: a stalled
+        # DVR connection makes ffmpeg exit instead of blocking forever.
+        cmd += ["-rtsp_transport", "tcp", "-timeout", "15000000"]
+    cmd += [
+        "-i", input_url,
+        "-t", str(duration_seconds),
+        "-c:v", "copy", "-an",
+        # Fragmented mp4: a clip cut short (cancel, crash) stays playable.
+        "-movflags", "+frag_keyframe+empty_moov",
+        "-progress", "pipe:1", "-nostats",
+        str(output_path),
+    ]
+    return cmd
+
+
+def _stop_ffmpeg(proc: subprocess.Popen) -> None:
+    """Ask ffmpeg to finish (q on stdin), then terminate, then kill. Always
+    reaps the process, so no zombie is left behind."""
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+    except OSError:
+        pass  # ffmpeg already exited and closed its stdin
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    proc.kill()
+    proc.wait()
+
+
+def _read_progress(stream, duration_seconds: float, on_progress, state: dict) -> None:
+    """Drain ffmpeg's `-progress pipe:1` output until EOF. Runs in its own
+    thread; it must keep reading even if on_progress misbehaves, otherwise
+    ffmpeg blocks on a full stdout pipe."""
+    current = None
+    for raw in stream:
+        key, _, value = raw.decode(errors="replace").strip().partition("=")
+        if key in ("out_time_us", "out_time_ms"):
+            # Both keys are microseconds in ffmpeg's progress output
+            # (out_time_ms is misnamed). "N/A" shows up early; skip it.
+            try:
+                current = int(value) / 1_000_000
+            except ValueError:
+                pass
+        elif key == "progress" and current is not None:
+            # One `progress=` line closes each progress block.
+            state["seconds"] = current
+            if on_progress is not None and duration_seconds > 0:
+                fraction = min(1.0, max(0.0, current / duration_seconds))
+                try:
+                    on_progress(fraction)
+                except Exception:
+                    pass  # a broken callback must not stall ffmpeg
+
+
+def _read_tail(path: Path, nbytes: int = 2048) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - nbytes))
+            return f.read().decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _probe_duration(path: Path) -> float | None:
+    if shutil.which("ffprobe") is None:
+        return None
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            return None
+        return float(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 class MediaBridge:
     def __init__(self):
         self._proc: subprocess.Popen | None = None
@@ -113,6 +220,11 @@ class MediaBridge:
         # Guards _playback_paths: written by the job worker thread (add/remove)
         # and the GC sweep (reconcile_paths). Never held across mediamtx API calls.
         self._playback_lock = threading.Lock()
+        # Supports one active capture at a time (the live ffmpeg, so stop() can
+        # kill it). The app must run a single uvicorn worker: each worker has its
+        # own MediaBridge, so a second worker would not see this capture.
+        self._active_lock = threading.Lock()
+        self._active_ffmpeg: subprocess.Popen | None = None
 
     def start(self, device: DeviceConfig, channels: list[dict]) -> None:
         paths = _build_paths(device, channels)
@@ -232,6 +344,14 @@ class MediaBridge:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
             self._proc = None
+        with self._active_lock:
+            active = self._active_ffmpeg
+        if active is not None and active.poll() is None:
+            active.kill()
+            try:
+                active.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
 
     def _add_path(self, name: str, path_config: dict) -> None:
         # Shared by add_playback_path below and by start()'s network-mode
@@ -389,6 +509,100 @@ class MediaBridge:
         if result.returncode != 0:
             raise RuntimeError(f"ffmpeg capture failed: {result.stderr.decode(errors='replace')}")
 
+    def capture_clip_job(
+        self,
+        name: str,
+        duration_seconds: float,
+        output_path: Path,
+        on_progress=None,
+        cancel_event: threading.Event | None = None,
+    ) -> float:
+        """Background-job version of capture_clip: same stream and cut-off, but
+        cancellable, reports progress, and cannot hang.
+
+        on_progress(fraction) gets a float in 0..1 as ffmpeg writes progress.
+        Setting cancel_event stops ffmpeg (q, then terminate, then kill), removes
+        the partial file and raises CaptureCancelled. Raises RuntimeError on
+        failure or if ffmpeg is still running after duration + CAPTURE_WATCHDOG_GRACE.
+        Returns the captured length in seconds.
+        """
+        # Same RTSP re-serve and credentials as capture_clip (see its comment).
+        url = f"rtsp://{MEDIAMTX_AUTH_USER}:{AUTH_KEY}@{MEDIAMTX_HOST}:{RTSP_PORT}/{name}"
+        cmd = _capture_cmd(url, duration_seconds, output_path)
+        return self._run_capture(cmd, duration_seconds, output_path, on_progress, cancel_event)
+
+    def _run_capture(
+        self,
+        cmd: list[str],
+        duration_seconds: float,
+        output_path: Path,
+        on_progress,
+        cancel_event: threading.Event | None,
+    ) -> float:
+        # stderr goes to a temp file rather than a pipe, so ffmpeg can never
+        # block on a full pipe buffer nobody is reading.
+        fd, log_name = tempfile.mkstemp(prefix=".capture-", suffix=".log", dir=output_path.parent)
+        log_path = Path(log_name)
+        progress: dict = {"seconds": None}
+        proc = None
+        try:
+            with os.fdopen(fd, "wb") as log_file:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log_file,
+                )
+            with self._active_lock:
+                self._active_ffmpeg = proc
+            reader = threading.Thread(
+                target=_read_progress,
+                args=(proc.stdout, duration_seconds, on_progress, progress),
+                daemon=True,
+            )
+            reader.start()
+
+            deadline = time.monotonic() + duration_seconds + CAPTURE_WATCHDOG_GRACE
+            try:
+                while True:
+                    try:
+                        returncode = proc.wait(timeout=0.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if cancel_event is not None and cancel_event.is_set():
+                        _stop_ffmpeg(proc)
+                        output_path.unlink(missing_ok=True)
+                        raise CaptureCancelled()
+                    if time.monotonic() > deadline:
+                        proc.kill()
+                        proc.wait()
+                        output_path.unlink(missing_ok=True)
+                        raise RuntimeError("capture timed out")
+            finally:
+                if proc.poll() is None:
+                    _stop_ffmpeg(proc)  # safety net for unexpected exceptions
+                reader.join(timeout=5)
+                proc.stdout.close()
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                with self._active_lock:
+                    if self._active_ffmpeg is proc:
+                        self._active_ffmpeg = None
+
+            if returncode != 0:
+                tail = _read_tail(log_path)
+                output_path.unlink(missing_ok=True)
+                raise RuntimeError(f"ffmpeg capture failed: {tail}")
+        finally:
+            log_path.unlink(missing_ok=True)
+
+        probed = _probe_duration(output_path)
+        if probed is not None:
+            return probed
+        if progress["seconds"] is not None:
+            return progress["seconds"]
+        return float(duration_seconds)
     def capture_frame(self, name: str, output_path: Path) -> None:
         """Grab one real frame from a live path via the RTSP re-serve, for
         `/api/snapshot`.
