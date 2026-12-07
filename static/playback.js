@@ -11,6 +11,15 @@ let continuousTimer = null;
 // The day currently shown by search() — drives the timeline scrubber below.
 let loadedSegments = [];
 let loadedDate = null;
+// Background download job (app/downloads.py). The job id is also kept in
+// sessionStorage so a reload resumes watching it. `downloadPoll` is the one
+// active poll loop; starting or cancelling a job stops the old one first, so
+// two loops can never run at once.
+const DOWNLOAD_JOB_KEY = 'dvr.downloadJob';
+const DOWNLOAD_POLL_MS = 2000;
+const DOWNLOAD_MAX_FAILURES = 5;
+const DOWNLOAD_FOOTNOTE = 'Saved as stream copy (H.265 channels stay H.265)';
+let downloadPoll = null;
 
 async function loadChannels() {
   const res = await authFetch('/api/channels');
@@ -172,7 +181,9 @@ async function stopCurrent() {
     currentPlaybackName = null;
   }
   if (hls) { hls.destroy(); hls = null; }
-  document.getElementById('downloadControls').style.display = 'none';
+  // Keep the controls visible while a download job is running, so its
+  // progress and Cancel button stay reachable after Stop or a page reload.
+  if (!downloadPoll) document.getElementById('downloadControls').style.display = 'none';
   document.getElementById('playerLabel').textContent = 'nothing playing';
   currentChannelId = null;
   currentSeg = null;
@@ -341,32 +352,201 @@ async function downloadClip() {
   const startTime = `${dateStr}T${pad(startHms)}Z`;
   const endTime = `${dateStr}T${pad(endHms)}Z`;
 
+  if (endTime <= startTime) {
+    alert('Download failed: end must be after start');
+    return;
+  }
+  if (downloadPoll) return; // one download at a time (the button is disabled anyway)
+
   const btn = document.getElementById('downloadBtn');
-  const originalText = btn.textContent;
-  btn.textContent = 'Preparing…';
+  btn.textContent = 'Starting…';
   btn.disabled = true;
+  let res;
   try {
-    const res = await authFetch('/api/download', {
+    res = await authFetch('/api/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ channelId: Number(currentChannelId), startTime, endTime }),
     });
+  } catch (e) {
+    alert('Download failed: network error — is the server running?');
+    idleDownloadUi();
+    return;
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert(`Download failed: ${err.detail || res.statusText}`);
+    idleDownloadUi();
+    return;
+  }
+  const job = await res.json();
+  const channelId = Number(currentChannelId);
+  sessionStorage.setItem(DOWNLOAD_JOB_KEY, JSON.stringify({ jobId: job.jobId, channelId }));
+  startDownloadPoll(job.jobId, channelId, job.estimateSeconds);
+}
+
+// Restores the download button and hides Cancel.
+function idleDownloadUi() {
+  const btn = document.getElementById('downloadBtn');
+  btn.textContent = 'Download ⬇';
+  btn.disabled = false;
+  btn.title = DOWNLOAD_FOOTNOTE;
+  document.getElementById('cancelDownloadBtn').style.display = 'none';
+}
+
+function downloadTitle(poll) {
+  const eta = poll.estimateSeconds == null ? '' : `about ${Math.max(1, Math.round(poll.estimateSeconds / 60))} min — `;
+  return `${eta}${DOWNLOAD_FOOTNOTE}`;
+}
+
+// Shows the job's current state on the button. Queued shows its place in line.
+function renderDownloadProgress(poll, job) {
+  const btn = document.getElementById('downloadBtn');
+  if (job.status === 'running') {
+    btn.textContent = `Preparing ${Math.floor((job.progress || 0) * 100)}%…`;
+  } else if (job.position) {
+    btn.textContent = `Queued (#${job.position})…`;
+  } else {
+    btn.textContent = 'Queued…';
+  }
+  btn.title = downloadTitle(poll);
+}
+
+// Starts watching a job, stopping any loop already running. Polls once right
+// away (so a reload shows the current state), then every DOWNLOAD_POLL_MS.
+function startDownloadPoll(jobId, channelId, estimateSeconds) {
+  stopDownloadPoll();
+  const poll = { jobId, channelId, timer: null, failures: 0, stopped: false, estimateSeconds: estimateSeconds ?? null };
+  downloadPoll = poll;
+  const btn = document.getElementById('downloadBtn');
+  btn.disabled = true;
+  btn.textContent = 'Queued…';
+  btn.title = downloadTitle(poll);
+  document.getElementById('cancelDownloadBtn').style.display = '';
+  pollDownload(poll);
+}
+
+// Clears the active loop, if any. The `stopped` flag makes an in-flight
+// request from that loop return without touching the UI.
+function stopDownloadPoll() {
+  if (!downloadPoll) return;
+  clearTimeout(downloadPoll.timer);
+  downloadPoll.stopped = true;
+  downloadPoll = null;
+}
+
+// Ends a job from the UI's point of view: stops its loop, forgets it, restores
+// the button. A stale poll (not the current one) changes nothing.
+function endDownload(poll) {
+  if (poll !== downloadPoll) return;
+  stopDownloadPoll();
+  sessionStorage.removeItem(DOWNLOAD_JOB_KEY);
+  idleDownloadUi();
+}
+
+// Schedules the next poll only after this one finished, so polls never overlap.
+function scheduleDownloadPoll(poll) {
+  poll.timer = setTimeout(() => pollDownload(poll), DOWNLOAD_POLL_MS);
+}
+
+async function pollDownload(poll) {
+  if (poll.stopped) return;
+  let job;
+  try {
+    const res = await authFetch(`/api/download/${poll.jobId}`);
+    if (poll.stopped) return;
+    if (res.status === 404) {
+      // Unknown job: the server restarted or the job expired.
+      endDownload(poll);
+      alert('Download lost (server restarted or link expired) — please try again');
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    job = await res.json();
+  } catch (e) {
+    if (poll.stopped) return;
+    poll.failures += 1;
+    if (poll.failures >= DOWNLOAD_MAX_FAILURES) {
+      endDownload(poll);
+      alert('Download failed: lost contact with the server — please try again');
+      return;
+    }
+    scheduleDownloadPoll(poll);
+    return;
+  }
+  poll.failures = 0;
+  if (poll.estimateSeconds == null && job.estimateSeconds != null) poll.estimateSeconds = job.estimateSeconds;
+
+  if (job.status === 'done') {
+    await saveDownload(poll, job);
+    return;
+  }
+  if (job.status === 'error') {
+    endDownload(poll);
+    alert(`Download failed: ${job.error || 'unknown error'}`);
+    return;
+  }
+  if (job.status === 'cancelled') {
+    endDownload(poll); // cancelled from elsewhere: no alert, the user asked for it
+    return;
+  }
+  renderDownloadProgress(poll, job);
+  scheduleDownloadPoll(poll);
+}
+
+// The job is done: trade it for a single-use link and let the browser fetch
+// the file by navigation. No fetch or blob here, since the file can be GBs.
+async function saveDownload(poll, job) {
+  let url;
+  try {
+    const res = await authFetch(`/api/download/${poll.jobId}/token`, { method: 'POST' });
+    if (poll.stopped) return;
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
+      endDownload(poll);
       alert(`Download failed: ${err.detail || res.statusText}`);
       return;
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `ch${currentChannelId}_${startTime.replace(/[:T]/g, '-').replace('Z','')}.mp4`;
-    a.click();
-    URL.revokeObjectURL(url);
-  } finally {
-    btn.textContent = originalText;
-    btn.disabled = false;
+    url = (await res.json()).url;
+  } catch (e) {
+    if (poll.stopped) return;
+    endDownload(poll);
+    alert('Download failed: could not get the file link — please try again');
+    return;
   }
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = job.filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  endDownload(poll);
+}
+
+// Cancel: stop watching and restore the UI at once, then tell the server.
+async function cancelDownload() {
+  const poll = downloadPoll;
+  if (!poll) return;
+  endDownload(poll);
+  try {
+    const res = await authFetch(`/api/download/${poll.jobId}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+  } catch (e) {
+    alert('Could not cancel on the server — the download may still finish');
+  }
+}
+
+// On page load: resume watching a job started before a reload, if remembered.
+function resumeDownload() {
+  let saved = null;
+  try { saved = JSON.parse(sessionStorage.getItem(DOWNLOAD_JOB_KEY)); } catch (e) { saved = null; }
+  if (!saved || !saved.jobId) {
+    sessionStorage.removeItem(DOWNLOAD_JOB_KEY);
+    return;
+  }
+  document.getElementById('downloadControls').style.display = 'inline-flex';
+  startDownloadPoll(saved.jobId, saved.channelId, null);
 }
 
 async function takeSnapshot() {
@@ -388,6 +568,7 @@ document.getElementById('searchBtn').onclick = search;
 document.getElementById('jumpBtn').onclick = jumpToTime;
 document.getElementById('stopBtn').onclick = stopCurrent;
 document.getElementById('downloadBtn').onclick = downloadClip;
+document.getElementById('cancelDownloadBtn').onclick = cancelDownload;
 document.getElementById('snapshotBtn').onclick = takeSnapshot;
 document.getElementById('timeline').onclick = seekTimeline;
 
@@ -418,3 +599,4 @@ document.getElementById('video').addEventListener('timeupdate', updateMarker);
 // IIFE above) once channels are loaded, so segments/timeline show up
 // without requiring a manual "Search recordings" click.
 ensureAuthKey().then(loadChannels).then(search);
+resumeDownload();
