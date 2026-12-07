@@ -181,7 +181,9 @@ async function stopCurrent() {
     currentPlaybackName = null;
   }
   if (hls) { hls.destroy(); hls = null; }
-  document.getElementById('downloadControls').style.display = 'none';
+  // Keep the controls visible while a download job is running, so its
+  // progress and Cancel button stay reachable after Stop or a page reload.
+  if (!downloadPoll) document.getElementById('downloadControls').style.display = 'none';
   document.getElementById('playerLabel').textContent = 'nothing playing';
   currentChannelId = null;
   currentSeg = null;
@@ -543,6 +545,7 @@ function resumeDownload() {
     sessionStorage.removeItem(DOWNLOAD_JOB_KEY);
     return;
   }
+  document.getElementById('downloadControls').style.display = 'inline-flex';
   startDownloadPoll(saved.jobId, saved.channelId, null);
 }
 
